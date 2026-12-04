@@ -17,15 +17,16 @@
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 		</PackageReference>
 
-		<PackageReference Include="BepInEx.Core" Version="5.4.21" />
+		<PackageReference Include="BepInEx.Core" Version="5.*" />
 
 		<PackageReference Include="R2API.Items" Version="1.0.*" />
 		<PackageReference Include="R2API.Language" Version="1.0.*" />
+		<PackageReference Include="R2API.RecalculateStats" Version="1.*" />
 
 		<PackageReference Include="UnityEngine.Modules" Version="2021.3.45" />
 		<PackageReference Include="RiskOfRain2.GameLibs" Version="*-*" />
-		<PackageReference Include="MMHOOK.RoR2" Version="*" NoWarn="NU1701" />
-        <PackageReference Include="RoR2BepInExPack" Version="*" />
+		<PackageReference Include="MMHOOK.RoR2" Version="*-*" />
+        <PackageReference Include="RoR2BepInExPack" Version="*-*" />
 	</ItemGroup>
 
 	<ItemGroup>
