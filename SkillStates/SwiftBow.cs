@@ -4,6 +4,5 @@ namespace HuntressAlter.SkillStates
 {
     public class SwiftBow : SkillDef
     {
-        
     }
 }
