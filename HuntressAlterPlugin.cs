@@ -1,6 +1,9 @@
+using System;
 using BepInEx;
 using EntityStates.Huntress.HuntressWeapon;
 using ExamplePlugin;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using R2API;
 using RoR2;
 using RoR2.Orbs;
@@ -16,8 +19,8 @@ namespace HuntressAlter
     {
         private const int BaseArrowCount = 3;
         private const float AttackSpeedPerExtraArrow = 0.3f;
-
-        private static SkillDef skill;
+        private static SkillDef swiftBowSkill;
+        private static SkillDef longBowSkill;
         private static BuffDef swiftBowBuff;
         //private static bool RiskyModLoaded = false;
 
@@ -28,8 +31,8 @@ namespace HuntressAlter
             PrimaryTokens();
             RegisterPrimaryLanguageTokens();
             CreateSwiftBowBuff();
-            RegisterSwiftBowLanguage();
-            StartSwiftBowSkill();
+            RegisterPassiveLanguageTokens();
+            StartPassiveSkills();
 
             AddHooks();
         }
@@ -93,23 +96,38 @@ namespace HuntressAlter
 
             if (!self ||
                 self.bodyIndex != RoR2Content.BodyPrefabs.HuntressBody.bodyIndex ||
-                !IsSwiftBowEquipped(self))
+                (!IsSwiftBowEquipped(self) && !IsLongBowEquipped(self)))
             {
                 return;
             }
 
-            float bonusCritChance = Mathf.Max(0f, self.crit - 1f);
-            self.crit -= bonusCritChance;
-            self.attackSpeed += bonusCritChance / 100f;
+            if (IsSwiftBowEquipped(self))
+            {
+                float bonusCritChance = Mathf.Max(0f, self.crit - 1f);
+                self.crit -= bonusCritChance;
+                self.attackSpeed += bonusCritChance / 100f;
 
-            Log.Debug($"Converted {bonusCritChance}% bonus crit into attack speed. Crit: {self.crit}%, attack speed: {self.attackSpeed}.");
+                Log.Debug($"Converted {bonusCritChance}% bonus crit into attack speed. Crit: {self.crit}%, attack speed: {self.attackSpeed}.");
+            }
+            else if (IsLongBowEquipped(self))
+            {
+                float bonusAttackSpeed = Mathf.Max(0f, self.attackSpeed - 1f);
+                self.attackSpeed -= bonusAttackSpeed;
+                self.crit += bonusAttackSpeed * 100f;
+
+                float overflowCritChance = Mathf.Max(0f, self.crit - 100f);
+                self.crit -= overflowCritChance;
+                self.critMultiplier += overflowCritChance / 50f;
+
+                Log.Debug($"Converted {bonusAttackSpeed * 100f}% bonus attack speed into crit and {overflowCritChance}% excess crit into crit multiplier. Crit: {self.crit}%, crit multiplier: {self.critMultiplier}x, attack speed: {self.attackSpeed}.");
+            }
         }
 
         private void AddHooks()
         {
             On.EntityStates.Huntress.HuntressWeapon.FireFlurrySeekingArrow.OnEnter += CustomFlurry;
             On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnExit += OnSeekingAttackExit;
-            On.EntityStates.Huntress.HuntressWeapon.FireArrow.OnExit += OnArrowPrimaryExit;
+            IL.EntityStates.Huntress.HuntressWeapon.ThrowGlaive.FireOrbGlaive += ThrowGlaiveOnFireOrbGlaive;
             On.RoR2.Orbs.OrbManager.AddOrb += RollFlurryArrowCrit;
             On.RoR2.CharacterBody.RecalculateStats += CharacterBody_RecalculateStats;
 
@@ -161,12 +179,33 @@ namespace HuntressAlter
         {
             orig(self);
             ApplySwiftBowBuff(self.characterBody);
+
         }
 
-        private static void OnArrowPrimaryExit(On.EntityStates.Huntress.HuntressWeapon.FireArrow.orig_OnExit orig, FireArrow self)
+        private void ThrowGlaiveOnFireOrbGlaive(ILContext il)
         {
-            orig(self);
-            ApplySwiftBowBuff(self.characterBody);
+            ILCursor c = new(il);
+
+            int lightningOrbIndex = -1;
+
+            if(c.TryGotoNext(MoveType.After,
+                x => x.MatchLdloc(out lightningOrbIndex),
+                x => x.MatchLdsfld<ThrowGlaive>(nameof(ThrowGlaive.maxBounceCount)),
+                x => x.MatchStfld<LightningOrb>(nameof(LightningOrb.bouncesRemaining))))
+            {
+                c.Emit(OpCodes.Ldarg_0);
+                c.Emit(OpCodes.Ldloc, lightningOrbIndex);
+                c.EmitDelegate<Action<ThrowGlaive, LightningOrb>>((throwGlaive, lightningOrb) =>
+                {
+                    int extraBounces = Mathf.Max(0, Mathf.FloorToInt((throwGlaive.attackSpeedStat - 1f) / AttackSpeedPerExtraArrow + 0.00001f));
+
+                    lightningOrb.bouncesRemaining += extraBounces;
+                });
+            }
+            else
+            {
+                Log.Fatal("Failed to apply ThrowGlaiveOnFireOrbGlaive IL hook.");
+            }
         }
 
         private static void ApplySwiftBowBuff(CharacterBody attackerBody)
@@ -216,48 +255,73 @@ namespace HuntressAlter
             attackerBody.RecalculateStats();
         }
 
-        private static void StartSwiftBowSkill()
+        private static void StartPassiveSkills()
         {
-            skill = ScriptableObject.CreateInstance<SkillStates.SwiftBow>();
-
-            (skill as ScriptableObject).name = "SwiftBow";
-
-            skill.skillName = "Swift Bow";
-            skill.skillNameToken = "HUNTRESSALTER_SWIFTBOW_NAME";
-            skill.skillDescriptionToken = "HUNTRESSALTER_SWIFTBOW_DESCRIPTION";
-            skill.keywordTokens = ["HUNTRESSALTER_SWIFTBOW_KEYWORD"];
-
             GameObject huntressPrefab = Addressables
                 .LoadAssetAsync<GameObject>("RoR2/Base/Huntress/HuntressBody.prefab")
                 .WaitForCompletion();
 
-            skill.icon = FindFlurrySkillIcon(huntressPrefab);
+            Sprite flurryIcon = FindFlurrySkillIcon(huntressPrefab);
+            swiftBowSkill = CreatePassiveSkill(
+                ScriptableObject.CreateInstance<SkillStates.SwiftBow>(),
+                "SwiftBow",
+                "Swift Bow",
+                "HUNTRESSALTER_SWIFTBOW_NAME",
+                "HUNTRESSALTER_SWIFTBOW_DESCRIPTION",
+                "HUNTRESSALTER_SWIFTBOW_KEYWORD",
+                flurryIcon);
+            Sprite strafeIcon = FindStrafeSkillIcon(huntressPrefab);
+            longBowSkill = CreatePassiveSkill(
+                ScriptableObject.CreateInstance<SkillStates.LongBow>(),
+                "LongBow",
+                "Laser Long Bow Mk. III",
+                "HUNTRESSALTER_LONGBOW_NAME",
+                "HUNTRESSALTER_LONGBOW_DESCRIPTION",
+                "HUNTRESSALTER_LONGBOW_KEYWORD",
+                strafeIcon);
 
-            skill.activationState = new EntityStates.SerializableEntityStateType("EntityStates.Idle");
-            skill.activationStateMachineName = "Body";
-            skill.baseMaxStock = 1;
-            skill.baseRechargeInterval = 0f;
-            skill.beginSkillCooldownOnSkillEnd = false;
-            skill.isCombatSkill = false;
-            skill.mustKeyPress = false;
-
-            ContentAddition.AddSkillDef(skill);
+            ContentAddition.AddSkillDef(swiftBowSkill);
+            ContentAddition.AddSkillDef(longBowSkill);
 
             if (huntressPrefab)
             {
                 AddPassiveSkillSlot(
                     huntressPrefab,
-                    "SwiftBow",
+                    "HuntressPassives",
                     "HUNTRESSALTER_LOADOUT_PASSIVE",
                     [
                         new SkillFamily.Variant
                         {
-                            skillDef = skill,
+                            skillDef = swiftBowSkill,
                             unlockableDef = null,
-                            viewableNode = new ViewablesCatalog.Node(skill.skillNameToken, false)
+                            viewableNode = new ViewablesCatalog.Node(swiftBowSkill.skillNameToken, false)
+                        },
+                        new SkillFamily.Variant
+                        {
+                            skillDef = longBowSkill,
+                            unlockableDef = null,
+                            viewableNode = new ViewablesCatalog.Node(longBowSkill.skillNameToken, false)
                         }
                     ]);
             }
+        }
+
+        private static SkillDef CreatePassiveSkill(SkillDef skillDef, string assetName, string skillName, string nameToken, string descriptionToken, string keywordToken, Sprite icon)
+        {
+            (skillDef as ScriptableObject).name = assetName;
+            skillDef.skillName = skillName;
+            skillDef.skillNameToken = nameToken;
+            skillDef.skillDescriptionToken = descriptionToken;
+            skillDef.keywordTokens = [keywordToken];
+            skillDef.icon = icon;
+            skillDef.activationState = new EntityStates.SerializableEntityStateType("EntityStates.Idle");
+            skillDef.activationStateMachineName = "Body";
+            skillDef.baseMaxStock = 1;
+            skillDef.baseRechargeInterval = 0f;
+            skillDef.beginSkillCooldownOnSkillEnd = false;
+            skillDef.isCombatSkill = false;
+            skillDef.mustKeyPress = false;
+            return skillDef;
         }
 
         private static GenericSkill AddPassiveSkillSlot(GameObject bodyPrefab, string slotName, string loadoutTitleToken, SkillFamily.Variant[] variants)
@@ -283,12 +347,15 @@ namespace HuntressAlter
             return skillSlot;
         }
 
-        private static void RegisterSwiftBowLanguage()
+        private static void RegisterPassiveLanguageTokens()
         {
             LanguageAPI.Add("HUNTRESSALTER_SWIFTBOW_NAME", "Laser Swift Bow Mk. II");
             LanguageAPI.Add("HUNTRESSALTER_SWIFTBOW_DESCRIPTION", "All <style=cIsDamage>Critical Strike Chance</style> is converted into <style=cIsDamage>Attack Speed</style>. Using your primary attack grants <style=cIsUtility>+5% attack speed</style> for 5 seconds, up to 30%.");
             LanguageAPI.Add("HUNTRESSALTER_SWIFTBOW_KEYWORD", "Swift Bow");
-            LanguageAPI.Add("HUNTRESSALTER_LOADOUT_PASSIVE", "Passive");
+            LanguageAPI.Add("HUNTRESSALTER_LONGBOW_NAME", "Laser Long Bow Mk. III");
+            LanguageAPI.Add("HUNTRESSALTER_LONGBOW_DESCRIPTION", "All <style=cIsDamage>Attack Speed</style> is converted into <style=cIsDamage>Critical Strike Chance</style>. <style=cIsDamage>Critical Strike Chance</style> above 100% is converted into <style=cIsDamage>Critical Strike Multiplier</style>.</style>");
+            LanguageAPI.Add("HUNTRESSALTER_LONGBOW_KEYWORD", "Long Bow");
+            LanguageAPI.Add("HUNTRESSALTER_LOADOUT_PASSIVE", "Misc");
         }
 
         private static void RegisterPrimaryLanguageTokens()
@@ -301,13 +368,24 @@ namespace HuntressAlter
 
         private static bool IsSwiftBowEquipped(CharacterBody body)
         {
-            if (!body || !skill)
+            if (!body || !swiftBowSkill)
             {
                 return false;
             }
 
             SkillLocator skillLocator = body.skillLocator;
-            return skillLocator && skillLocator.FindSkillByDef(skill) != null;
+            return skillLocator && skillLocator.FindSkillByDef(swiftBowSkill) != null;
+        }
+
+        private static bool IsLongBowEquipped(CharacterBody body)
+        {
+            if (!body || !longBowSkill)
+            {
+                return false;
+            }
+
+            SkillLocator skillLocator = body.skillLocator;
+            return skillLocator && skillLocator.FindSkillByDef(longBowSkill) != null;
         }
 
         private static Sprite FindFlurrySkillIcon(GameObject huntressPrefab)
@@ -336,11 +414,37 @@ namespace HuntressAlter
             return null;
         }
 
+        private static Sprite FindStrafeSkillIcon(GameObject huntressPrefab)
+        {
+            if (!huntressPrefab)
+            {
+                return null;
+            }
+
+            SkillLocator skillLocator = huntressPrefab.GetComponent<SkillLocator>();
+
+            if (!skillLocator || !skillLocator.primary || !skillLocator.primary.skillFamily)
+            {
+                return null;
+            }
+
+            foreach (SkillFamily.Variant variant in skillLocator.primary.skillFamily.variants)
+            {
+                if (variant.skillDef &&
+                    variant.skillDef.activationState.stateType == typeof(FireSeekingArrow))
+                {
+                    return variant.skillDef.icon;
+                }
+            }
+
+            return null;
+        }
+
         public void OnDestroy()
         {
             On.EntityStates.Huntress.HuntressWeapon.FireFlurrySeekingArrow.OnEnter -= CustomFlurry;
             On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnExit -= OnSeekingAttackExit;
-            On.EntityStates.Huntress.HuntressWeapon.FireArrow.OnExit -= OnArrowPrimaryExit;
+            IL.EntityStates.Huntress.HuntressWeapon.ThrowGlaive.FireOrbGlaive -= ThrowGlaiveOnFireOrbGlaive;
             On.RoR2.Orbs.OrbManager.AddOrb -= RollFlurryArrowCrit;
             On.RoR2.CharacterBody.RecalculateStats -= CharacterBody_RecalculateStats;
             RecalculateStatsAPI.GetStatCoefficients -= RecalculateStatsAPI_GetStatCoefficients;
