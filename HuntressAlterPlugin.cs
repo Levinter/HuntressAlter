@@ -1,5 +1,6 @@
 using System;
 using BepInEx;
+using EntityStates;
 using EntityStates.Huntress.HuntressWeapon;
 using ExamplePlugin;
 using Mono.Cecil.Cil;
@@ -19,9 +20,11 @@ namespace HuntressAlter
     {
         private const int BaseArrowCount = 3;
         private const float AttackSpeedPerExtraArrow = 0.3f;
+        public const int strafeUseCount = 0;
         private static SkillDef swiftBowSkill;
         private static SkillDef longBowSkill;
         private static BuffDef swiftBowBuff;
+
         //private static bool RiskyModLoaded = false;
 
         public void Awake()
@@ -33,8 +36,10 @@ namespace HuntressAlter
             CreateSwiftBowBuff();
             RegisterPassiveLanguageTokens();
             StartPassiveSkills();
-
+            
             AddHooks();
+
+            
         }
 
         /*private void InitRiskyModCompatibility()
@@ -107,7 +112,7 @@ namespace HuntressAlter
                 self.crit -= bonusCritChance;
                 self.attackSpeed += bonusCritChance / 100f;
 
-                Log.Debug($"Converted {bonusCritChance}% bonus crit into attack speed. Crit: {self.crit}%, attack speed: {self.attackSpeed}.");
+                //Log.Debug($"Converted {bonusCritChance}% bonus crit into attack speed. Crit: {self.crit}%, attack speed: {self.attackSpeed}.");
             }
             else if (IsLongBowEquipped(self))
             {
@@ -119,19 +124,54 @@ namespace HuntressAlter
                 self.crit -= overflowCritChance;
                 self.critMultiplier += overflowCritChance / 50f;
 
-                Log.Debug($"Converted {bonusAttackSpeed * 100f}% bonus attack speed into crit and {overflowCritChance}% excess crit into crit multiplier. Crit: {self.crit}%, crit multiplier: {self.critMultiplier}x, attack speed: {self.attackSpeed}.");
+                //Log.Debug($"Converted {bonusAttackSpeed * 100f}% bonus attack speed into crit and {overflowCritChance}% excess crit into crit multiplier. Crit: {self.crit}%, crit multiplier: {self.critMultiplier}x, attack speed: {self.attackSpeed}.");
             }
         }
 
         private void AddHooks()
         {
             On.EntityStates.Huntress.HuntressWeapon.FireFlurrySeekingArrow.OnEnter += CustomFlurry;
+            On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnEnter += ForceFourthStrafeCrit;
             On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnExit += OnSeekingAttackExit;
             IL.EntityStates.Huntress.HuntressWeapon.ThrowGlaive.FireOrbGlaive += ThrowGlaiveOnFireOrbGlaive;
             On.RoR2.Orbs.OrbManager.AddOrb += RollFlurryArrowCrit;
             On.RoR2.CharacterBody.RecalculateStats += CharacterBody_RecalculateStats;
+            On.EntityStates.GenericBulletBaseState.OnEnter += ModifyBallistaDamage;
+            On.EntityStates.GenericBulletBaseState.ModifyBulletAttack += ModifyBallistaCrit;
 
             RecalculateStatsAPI.GetStatCoefficients += RecalculateStatsAPI_GetStatCoefficients;
+        }
+
+        private static void ModifyBallistaCrit(
+            On.EntityStates.GenericBulletBaseState.orig_ModifyBulletAttack orig,
+            GenericBulletBaseState self,
+            ref BulletAttack bulletAttack)
+        {
+            orig(self, ref bulletAttack);
+
+            if (self is EntityStates.Huntress.Weapon.FireArrowSnipe)
+            {
+                bulletAttack.isCrit = true;
+            }
+        }
+
+        private static void ModifyBallistaDamage(
+            On.EntityStates.GenericBulletBaseState.orig_OnEnter orig,
+            GenericBulletBaseState self)
+        {
+            if (self is EntityStates.Huntress.Weapon.FireArrowSnipe)
+            {
+                self.damageCoefficient = 4.5f;
+
+                CharacterBody body = self.characterBody;
+                if (IsLongBowEquipped(body) && body.critMultiplier > 0f)
+                {
+                    float overflowCritMultiplier = body.crit / 50f;
+                    self.damageCoefficient *= (body.critMultiplier + overflowCritMultiplier) / body.critMultiplier;
+                }
+            }
+
+            orig(self);
         }
 
         private static void CustomFlurry(On.EntityStates.Huntress.HuntressWeapon.FireFlurrySeekingArrow.orig_OnEnter orig, FireFlurrySeekingArrow self)
@@ -150,7 +190,7 @@ namespace HuntressAlter
 
             int extraArrowCount = Mathf.FloorToInt((self.attackSpeedStat - 1f) / AttackSpeedPerExtraArrow + 0.00001f);
 
-            Log.Debug($"Calculated extra arrow count: {extraArrowCount} based on attack speed: {self.attackSpeedStat}.");
+            //Log.Debug($"Calculated extra arrow count: {extraArrowCount} based on attack speed: {self.attackSpeedStat}.");
 
             if (extraArrowCount > 12)
             {
@@ -158,6 +198,31 @@ namespace HuntressAlter
             }
 
             self.maxArrowCount = BaseArrowCount + extraArrowCount;
+        }
+
+        private static void ForceFourthStrafeCrit(On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.orig_OnEnter orig, FireSeekingArrow self)
+        {
+            orig(self);
+
+            if (self.GetType() != typeof(FireSeekingArrow) || !self.characterBody)
+            {
+                return;
+            }
+
+            HuntressShotTracker tracker = self.characterBody.GetComponent<HuntressShotTracker>();
+            if (!tracker || !tracker.ConsumeGuaranteedCrit())
+            {
+                return;
+            }
+
+            self.isCrit = true;
+
+            CharacterBody body = self.characterBody;
+            if (IsLongBowEquipped(body) && body.critMultiplier > 0f)
+            {
+                float overflowCritMultiplier = body.crit / 50f;
+                self.orbDamageCoefficient *= (body.critMultiplier + overflowCritMultiplier) / body.critMultiplier;
+            }
         }
 
         private static void RollFlurryArrowCrit(On.RoR2.Orbs.OrbManager.orig_AddOrb orig, OrbManager self, Orb orb)
@@ -179,7 +244,6 @@ namespace HuntressAlter
         {
             orig(self);
             ApplySwiftBowBuff(self.characterBody);
-
         }
 
         private void ThrowGlaiveOnFireOrbGlaive(ILContext il)
@@ -285,6 +349,12 @@ namespace HuntressAlter
 
             if (huntressPrefab)
             {
+                if (!huntressPrefab.GetComponent<HuntressShotTracker>())
+                {
+                    huntressPrefab.AddComponent<HuntressShotTracker>();
+                    Log.Fatal("HuntressShotTracker component added to Huntress prefab.");
+                }
+
                 AddPassiveSkillSlot(
                     huntressPrefab,
                     "HuntressPassives",
@@ -443,10 +513,14 @@ namespace HuntressAlter
         public void OnDestroy()
         {
             On.EntityStates.Huntress.HuntressWeapon.FireFlurrySeekingArrow.OnEnter -= CustomFlurry;
+            On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnEnter -= ForceFourthStrafeCrit;
             On.EntityStates.Huntress.HuntressWeapon.FireSeekingArrow.OnExit -= OnSeekingAttackExit;
             IL.EntityStates.Huntress.HuntressWeapon.ThrowGlaive.FireOrbGlaive -= ThrowGlaiveOnFireOrbGlaive;
             On.RoR2.Orbs.OrbManager.AddOrb -= RollFlurryArrowCrit;
             On.RoR2.CharacterBody.RecalculateStats -= CharacterBody_RecalculateStats;
+            On.EntityStates.GenericBulletBaseState.OnEnter -= ModifyBallistaDamage;
+            On.EntityStates.GenericBulletBaseState.ModifyBulletAttack -= ModifyBallistaCrit;
+
             RecalculateStatsAPI.GetStatCoefficients -= RecalculateStatsAPI_GetStatCoefficients;
         }
     }
